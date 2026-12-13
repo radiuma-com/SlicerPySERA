@@ -173,7 +173,6 @@ def load_parameters() -> dict:
 
 CFG_FILE = load_parameters()
 RDEF = CFG_FILE.get("radiomics") or {}
-CLI_MAP = CFG_FILE.get("cli_key_map") or {}
 
 # -------------------------------
 # Slicer module metadata
@@ -262,35 +261,56 @@ class PySERALogic(ScriptedLoadableModuleLogic):
         cfg.update(params_from_ui or {})
         return cfg
 
-    def _build_cli_kwargs(self, cfg: dict) -> dict:
-        cli = {}
-        passthru_str = {"categories", "dimensions", "extraction_mode", "deep_learning_model", "report"}
-
-        for src_key, dst_key in (CLI_MAP or {}).items():
-            if src_key not in cfg:
-                continue
-            raw = cfg[src_key]
+    def _build_process_batch_kwargs(self, cfg: dict) -> dict:
+        api_keys = {
+            "radiomics_BinSize": "bin_size",
+            **{
+                f"radiomics_{key}": key
+                for key in (
+                    "temporary_files_path", "apply_preprocessing", "min_roi_volume",
+                    "num_workers", "enable_parallelism", "categories", "dimensions",
+                    "report", "extraction_mode", "deep_learning_model",
+                    "aggregation_lesion", "roi_num", "roi_selection_mode",
+                    "feature_value_mode",
+                )
+            },
+        }
+        text_keys = {
+            "temporary_files_path", "categories", "dimensions", "report",
+            "extraction_mode", "deep_learning_model", "roi_selection_mode",
+            "feature_value_mode",
+        }
+        kwargs = {}
+        for source, target in api_keys.items():
+            raw = cfg.get(source)
             if raw is None or raw == "":
                 continue
+            value = str(raw).strip() if target in text_keys else self._normalize(raw)
+            if target in {"deep_learning_model", "roi_selection_mode"}:
+                value = value.lower()
+            if value is not None and value != "" and not (
+                target == "deep_learning_model" and value == "none"
+            ):
+                kwargs[target] = value
 
-            if dst_key in passthru_str:
-                cli[dst_key] = str(raw)
-            else:
-                val = self._normalize(raw)
-                if val is not None and val != "":
-                    cli[dst_key] = val
+        if kwargs.get("extraction_mode", "handcrafted_feature") == "handcrafted_feature":
+            ibsi_keys = (
+                "DataType", "DiscType", "VoxInterp", "ROIInterp",
+                "isotVoxSize", "isotVoxSize2D", "isScale", "isIsot2D",
+                "isGLround", "isReSegRng", "isOutliers", "isQuntzStat",
+                "ReSegIntrvl01", "ReSegIntrvl02", "ROI_PV", "qntz",
+                "IVH_Type", "IVH_DiscCont", "IVH_binSize",
+            )
+            ibsi = {}
+            for name in ibsi_keys:
+                key = f"radiomics_{name}"
+                value = self._normalize(cfg.get(key))
+                if value is not None and value != "":
+                    ibsi[key] = value
+            if ibsi:
+                kwargs["IBSI_based_parameters"] = ibsi
 
-        cli["extraction_mode"] = str(cfg.get("radiomics_extraction_mode", "handcrafted_feature"))
-
-        model = cfg.get("radiomics_deep_learning_model", None)
-        if model is not None and str(model).strip().lower() not in {"", "none"}:
-            cli["deep_learning_model"] = str(model)
-
-        rep = cfg.get("radiomics_report", None)
-        if rep is not None and str(rep).strip() != "":
-            cli["report"] = str(rep)
-
-        return cli
+        return kwargs
 
     @staticmethod
     def _configure_logging_level(cfg: dict):
@@ -324,16 +344,16 @@ class PySERALogic(ScriptedLoadableModuleLogic):
 
     def _run_process_batch(self, image_input, mask_input, cfg: dict):
         pysera = self._import_pysera()
-        cli_kwargs = self._build_cli_kwargs(cfg)
-        cli_kwargs.setdefault("categories", str(cfg.get("radiomics_categories", "all")))
-        cli_kwargs.setdefault("dimensions", str(cfg.get("radiomics_dimensions", "all")))
+        kwargs = self._build_process_batch_kwargs(cfg)
+        kwargs.setdefault("categories", str(cfg.get("radiomics_categories", "all")))
+        kwargs.setdefault("dimensions", str(cfg.get("radiomics_dimensions", "all")))
         self._configure_logging_level(cfg)
 
         return pysera.process_batch(
             image_input=image_input,
             mask_input=mask_input,
             output_path=cfg["_output_csv_path"],
-            **cli_kwargs,
+            **kwargs,
         )
 
     def run_single_case(self, image_path, mask_path, params=None):
@@ -1481,11 +1501,37 @@ class PySeraWidget(ScriptedLoadableModuleWidget):
 class PySeraTest(ScriptedLoadableModuleTest):
     def runTest(self):
         self.delayDisplay("Running PySera tests...")
-        try:
-            logic = PySERALogic()
-            assert logic is not None
-            self.delayDisplay("PySERALogic instantiation: OK")
-            logger.info("PySERALogic instantiation test passed")
-        except Exception as e:
-            self.delayDisplay(f"Test failed: {e}")
-            logger.error(f"PySeraTest failed: {e}")
+        from unittest.mock import patch
+
+        logic = PySERALogic()
+        cfg = {
+            "_output_csv_path": "unused",
+            "radiomics_BinSize": 32,
+            "radiomics_DiscType": "FBN",
+            "radiomics_DataType": "MR",
+            "radiomics_ROIInterp": "linear",
+            "radiomics_isotVoxSize": 0.0,
+            "radiomics_isQuntzStat": False,
+            "radiomics_enable_parallelism": False,
+            "radiomics_categories": "MORPH,GLCM",
+            "radiomics_dimensions": "1st,2D",
+        }
+        with patch.object(logic, "_import_pysera") as import_pysera:
+            logic._run_process_batch("image.nii.gz", "mask.nii.gz", cfg)
+            import_pysera.return_value.process_batch.assert_called_once_with(
+                image_input="image.nii.gz",
+                mask_input="mask.nii.gz",
+                output_path="unused",
+                bin_size=32,
+                enable_parallelism=0,
+                categories="MORPH,GLCM",
+                dimensions="1st,2D",
+                IBSI_based_parameters={
+                    "radiomics_DiscType": "FBN",
+                    "radiomics_DataType": "MR",
+                    "radiomics_ROIInterp": "linear",
+                    "radiomics_isotVoxSize": 0.0,
+                    "radiomics_isQuntzStat": 0,
+                },
+            )
+        self.delayDisplay("PySERA parameter forwarding passed.")
